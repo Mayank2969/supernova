@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "supernova-logger"
+version = "0.1.0"
+description = "Zero-friction LLM interaction logger - auto-captures AI coding assistant conversations to S3"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Mayank Mittal" }]
+keywords = ["llm", "logging", "s3", "ai", "antigravity", "cursor", "claude-code"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+dependencies = [
+    "typer>=0.9.0",
+    "rich>=13.0.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "mcp>=1.0.0",
+]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.29.0"]
+api = ["fastapi>=0.100.0", "uvicorn>=0.23.0", "boto3>=1.29.0"]
+all = ["boto3>=1.29.0", "fastapi>=0.100.0", "uvicorn>=0.23.0"]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+    "moto[s3]>=4.0.0",
+]
+
+[project.scripts]
+supernova = "supernova.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/mayankmittal/supernova"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/supernova"]
