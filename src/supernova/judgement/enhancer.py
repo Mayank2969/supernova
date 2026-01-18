@@ -1,7 +1,9 @@
 """Prompt enhancement with RAG and best practices."""
 
 import logging
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 from supernova.integrations.baml import (
@@ -14,28 +16,86 @@ from supernova.integrations.baml import (
 logger = logging.getLogger(__name__)
 
 
-# Default best practices from 12-factor agents and prompt engineering guides
+# Comprehensive best practices from 12-Factor Agents
+# Source: https://github.com/humanlayer/12-factor-agents
 DEFAULT_BEST_PRACTICES: list[BestPractice] = [
+    # Factor 1: Natural Language → Tool Calls
+    BestPractice(
+        id="define-actions",
+        title="Define Available Actions",
+        description="Be explicit about what actions/tools are available. Structure tasks as natural language → structured output.",
+        example="Available actions: search_database, create_record, send_email. Respond with JSON: {'action': 'action_name', 'params': {...}}",
+        source="12-factor-agents/factor-1",
+    ),
+    # Factor 2: Own Your Prompts
+    BestPractice(
+        id="explicit-prompts",
+        title="Make Prompts Explicit",
+        description="Make prompts explicit and readable. Avoid hidden prompt manipulation. Document structure and rationale.",
+        example="# Task Definition\nYour goal is to...\n# Constraints\nDo not...\n# Output Format\nReturn JSON with...",
+        source="12-factor-agents/factor-2",
+    ),
+    # Factor 3: Own Your Context Window
+    BestPractice(
+        id="context-engineering",
+        title="Context Engineering",
+        description="Include all necessary context upfront. Remove redundant info. Structure hierarchically (most important first).",
+        example="## Context\n- Project: E-commerce platform\n- Language: Python 3.11\n- Framework: FastAPI\n\n## Your Task\n...",
+        source="12-factor-agents/factor-3",
+    ),
+    # Factor 4: Tools Are Structured Output
+    BestPractice(
+        id="output-schema",
+        title="Define Output Schema",
+        description="Specify explicit output schemas in prompts. Include JSON/schema examples with required fields and types.",
+        example="Respond with this exact JSON structure:\n```json\n{\"result\": string, \"confidence\": float, \"sources\": [string]}\n```",
+        source="12-factor-agents/factor-4",
+    ),
+    # Factor 5: Unify State
+    BestPractice(
+        id="explicit-state",
+        title="Make State Explicit",
+        description="Include current state clearly in prompts. Avoid ambiguity about what the model knows.",
+        example="Current state: User has selected 3 items, total: $150. Previous step: Added discount code 'SAVE10'.",
+        source="12-factor-agents/factor-5",
+    ),
+    # Factor 6: Launch-Pause-Resume
+    BestPractice(
+        id="discrete-steps",
+        title="Define Discrete Steps",
+        description="Structure tasks as discrete, completable steps. Define clear completion criteria for each.",
+        example="Step 1: Analyze requirements (complete when you list all requirements)\nStep 2: Design solution (complete when you have architecture diagram)",
+        source="12-factor-agents/factor-6",
+    ),
+    # Factor 10: Small, Focused Agents
+    BestPractice(
+        id="focused-scope",
+        title="Keep Scope Focused",
+        description="Focus prompts on specific tasks. Avoid overloading with multiple responsibilities.",
+        example="Your ONLY task is to validate the user input. Do not process it, transform it, or store it.",
+        source="12-factor-agents/factor-10",
+    ),
+    # Core Prompt Engineering
     BestPractice(
         id="clear-goal",
         title="Clear Goal Definition",
         description="Every prompt should have a clearly stated goal or objective at the beginning.",
         example="Your task is to analyze the following code and identify potential security vulnerabilities.",
-        source="12-factor-agents",
+        source="prompt-engineering",
     ),
     BestPractice(
         id="output-format",
         title="Explicit Output Format",
         description="Specify the exact format you want the response in (JSON, markdown, numbered list, etc.).",
         example="Respond with a JSON object containing 'vulnerabilities' (array) and 'severity' (string).",
-        source="openai-guide",
+        source="prompt-engineering",
     ),
     BestPractice(
         id="constraints",
         title="Define Constraints",
         description="List any constraints, limitations, or boundaries for the response.",
         example="Keep your response under 500 words. Focus only on security issues, not style.",
-        source="12-factor-agents",
+        source="prompt-engineering",
     ),
     BestPractice(
         id="examples",
@@ -43,13 +103,6 @@ DEFAULT_BEST_PRACTICES: list[BestPractice] = [
         description="Include one or more examples of desired input/output pairs when helpful.",
         example="Example: Input: 'eval(user_input)' → Output: {'vulnerability': 'code injection', 'severity': 'critical'}",
         source="few-shot-prompting",
-    ),
-    BestPractice(
-        id="context",
-        title="Sufficient Context",
-        description="Provide all necessary background information the model needs to complete the task.",
-        example="This code is part of a Python web application using Flask. The user_input comes from a form.",
-        source="prompt-engineering",
     ),
     BestPractice(
         id="persona",
@@ -75,6 +128,101 @@ DEFAULT_BEST_PRACTICES: list[BestPractice] = [
 ]
 
 
+def load_practices_from_knowledge_file(filepath: Path) -> list[BestPractice]:
+    """
+    Load additional best practices from a knowledge markdown file.
+    
+    Parses the 12-factor agents knowledge file and extracts
+    practices from the "Prompt Enhancement Tips" sections.
+    """
+    if not filepath.exists():
+        logger.warning(f"Knowledge file not found: {filepath}")
+        return []
+    
+    content = filepath.read_text()
+    practices = []
+    
+    # Find all "Prompt Enhancement Tips:" sections
+    tips_pattern = r'\*\*Prompt Enhancement Tips:\*\*\n((?:- .+\n)+)'
+    matches = re.findall(tips_pattern, content)
+    
+    for i, tips_block in enumerate(matches):
+        tips = [line.strip('- \n') for line in tips_block.strip().split('\n') if line.strip()]
+        for j, tip in enumerate(tips):
+            if tip:
+                practices.append(BestPractice(
+                    id=f"rag-tip-{i}-{j}",
+                    title=tip[:50] + "..." if len(tip) > 50 else tip,
+                    description=tip,
+                    example="",
+                    source="12-factor-agents-rag",
+                ))
+    
+    logger.info(f"Loaded {len(practices)} practices from {filepath}")
+    return practices
+
+
+class RAGRetriever:
+    """Simple file-based RAG retriever for best practices."""
+    
+    def __init__(self, knowledge_dir: Optional[Path] = None):
+        if knowledge_dir is None:
+            # Default to package knowledge directory
+            knowledge_dir = Path(__file__).parent.parent / "knowledge"
+        self._knowledge_dir = knowledge_dir
+        self._practices: list[BestPractice] = []
+        self._loaded = False
+    
+    def _load(self):
+        """Load all knowledge files."""
+        if self._loaded:
+            return
+        
+        # Load 12-factor agents knowledge
+        twelve_factor_path = self._knowledge_dir / "12_factor_agents.md"
+        self._practices.extend(load_practices_from_knowledge_file(twelve_factor_path))
+        
+        # Load any other .md files in knowledge dir
+        if self._knowledge_dir.exists():
+            for md_file in self._knowledge_dir.glob("*.md"):
+                if md_file.name != "12_factor_agents.md":
+                    self._practices.extend(load_practices_from_knowledge_file(md_file))
+        
+        self._loaded = True
+    
+    def retrieve(self, prompt: str, top_k: int = 5) -> list[BestPractice]:
+        """
+        Retrieve relevant practices for a prompt.
+        
+        Currently uses simple keyword matching.
+        TODO: Implement vector similarity with embeddings.
+        """
+        self._load()
+        
+        if not self._practices:
+            return []
+        
+        # Simple keyword scoring
+        prompt_lower = prompt.lower()
+        scored = []
+        
+        for practice in self._practices:
+            score = 0
+            text = f"{practice.title} {practice.description}".lower()
+            
+            # Count word overlaps
+            for word in prompt_lower.split():
+                if len(word) > 3 and word in text:
+                    score += 1
+            
+            if score > 0:
+                scored.append((score, practice))
+        
+        # Return top_k by score
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [p for _, p in scored[:top_k]]
+
+
 @dataclass
 class EnhancerConfig:
     """Configuration for prompt enhancer."""
@@ -90,7 +238,7 @@ class PromptEnhancer:
     
     Flow:
     1. Analyze prompt structure and issues
-    2. Retrieve relevant best practices (default + RAG)
+    2. Retrieve relevant best practices (default + RAG from 12-factor-agents)
     3. Apply LLM reasoning to enhance
     4. Return enhanced prompt with reasoning
     """
@@ -102,7 +250,7 @@ class PromptEnhancer:
     ):
         self._baml = baml_processor or BAMLPromptProcessor()
         self._config = config or EnhancerConfig()
-        self._rag_retriever = None  # TODO: Implement RAG retriever
+        self._rag_retriever = RAGRetriever() if self._config.use_rag else None
     
     async def enhance(
         self,
@@ -119,17 +267,69 @@ class PromptEnhancer:
         Returns:
             EnhancedPrompt with improved version.
         """
+        import time
+        
+        logger.info(f"[ENHANCER] Starting enhance() for prompt ({len(prompt)} chars)")
+        
         # Step 1: Analyze the prompt
-        analysis = await self._baml.analyze(prompt)
-        logger.debug(f"Prompt analysis score: {analysis.overall_score}")
+        step_start = time.time()
+        logger.info(f"[ENHANCER] Step 1: Calling _baml.analyze()...")
+        try:
+            analysis = await self._baml.analyze(prompt)
+            logger.info(f"[ENHANCER] Step 1: ✓ Analysis complete in {time.time() - step_start:.2f}s, score={analysis.overall_score}")
+        except Exception as e:
+            logger.error(f"[ENHANCER] Step 1: ✗ Analysis FAILED: {type(e).__name__}: {e}")
+            raise
         
-        # Step 2: Gather best practices
-        best_practices = self._get_practices(prompt, additional_practices)
-        logger.debug(f"Applying {len(best_practices)} best practices")
+        # Delegate to enhance_with_analysis
+        return await self.enhance_with_analysis(prompt, analysis, additional_practices)
+    
+    async def enhance_with_analysis(
+        self,
+        prompt: str,
+        analysis: PromptAnalysis,
+        additional_practices: Optional[list[BestPractice]] = None,
+    ) -> EnhancedPrompt:
+        """
+        Enhance a prompt using a pre-computed analysis.
         
-        # Step 3: Enhance using BAML
-        enhanced = await self._baml.enhance(prompt, analysis, best_practices)
+        This avoids redundant BAML calls when analysis was already done.
         
+        Args:
+            prompt: Original prompt to enhance.
+            analysis: Pre-computed analysis of the prompt.
+            additional_practices: Extra best practices to apply.
+            
+        Returns:
+            EnhancedPrompt with improved version.
+        """
+        import time
+        
+        logger.info(f"[ENHANCER] enhance_with_analysis() for prompt ({len(prompt)} chars)")
+        
+        # Step 1: Gather best practices
+        step_start = time.time()
+        logger.info(f"[ENHANCER] Gathering best practices...")
+        try:
+            best_practices = self._get_practices(prompt, additional_practices)
+            logger.info(f"[ENHANCER] ✓ Got {len(best_practices)} practices in {time.time() - step_start:.2f}s")
+        except Exception as e:
+            logger.error(f"[ENHANCER] ✗ Getting practices FAILED: {type(e).__name__}: {e}")
+            raise
+        
+        # Step 2: Enhance using BAML
+        step_start = time.time()
+        logger.info(f"[ENHANCER] Calling _baml.enhance() with {len(best_practices)} practices...")
+        try:
+            enhanced = await self._baml.enhance(prompt, analysis, best_practices)
+            logger.info(f"[ENHANCER] ✓ Enhanced in {time.time() - step_start:.2f}s, result={len(enhanced.enhanced)} chars")
+        except Exception as e:
+            logger.error(f"[ENHANCER] ✗ Enhancement FAILED: {type(e).__name__}: {e}")
+            import traceback
+            logger.error(f"[ENHANCER] Traceback:\n{traceback.format_exc()}")
+            raise
+        
+        logger.info(f"[ENHANCER] enhance_with_analysis() complete!")
         return enhanced
     
     async def analyze_only(self, prompt: str) -> PromptAnalysis:
@@ -177,19 +377,22 @@ class PromptEnhancer:
         prompt: str,
         additional: Optional[list[BestPractice]] = None,
     ) -> list[BestPractice]:
-        """Get relevant best practices for the prompt."""
+        """Get relevant best practices for the prompt using RAG."""
         practices: list[BestPractice] = []
         
-        # Add default practices
+        # Add default practices (14 from 12-factor agents)
         if self._config.include_default_practices:
             practices.extend(DEFAULT_BEST_PRACTICES)
         
-        # Add RAG-retrieved practices
+        # Add RAG-retrieved practices from knowledge files
         if self._config.use_rag and self._rag_retriever:
-            # TODO: Implement RAG retrieval
-            # rag_practices = await self._rag_retriever.retrieve(prompt, top_k=self._config.rag_top_k)
-            # practices.extend(rag_practices)
-            pass
+            rag_practices = self._rag_retriever.retrieve(
+                prompt, 
+                top_k=self._config.rag_top_k
+            )
+            practices.extend(rag_practices)
+            if rag_practices:
+                logger.debug(f"RAG retrieved {len(rag_practices)} additional practices")
         
         # Add user-provided practices
         if additional:

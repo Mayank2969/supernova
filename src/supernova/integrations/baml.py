@@ -127,17 +127,24 @@ class BAMLPromptProcessor:
             return
         
         try:
-            # Try to import generated BAML client
-            from baml_client import b
+            # Try to import generated BAML client from supernova package
+            from supernova.baml_client import b
             self._client = b
             self._initialized = True
-            logger.info("BAML client initialized")
+            logger.info("BAML client initialized from supernova.baml_client")
         except ImportError:
-            logger.warning(
-                "BAML client not found. Run 'baml-cli generate' to create it. "
-                "Using stub implementations."
-            )
-            self._initialized = True
+            try:
+                # Fallback: try direct import (for different project structures)
+                from baml_client import b
+                self._client = b
+                self._initialized = True
+                logger.info("BAML client initialized from baml_client")
+            except ImportError:
+                logger.warning(
+                    "BAML client not found. Run 'baml-cli generate' in src/supernova/. "
+                    "Using stub implementations."
+                )
+                self._initialized = True
     
     async def analyze(self, prompt: str) -> PromptAnalysis:
         """
@@ -175,16 +182,33 @@ class BAMLPromptProcessor:
         Returns:
             EnhancedPrompt with improved version.
         """
+        import time
+        
+        logger.info(f"[BAML] enhance() called with {len(prompt)} char prompt, {len(best_practices)} practices")
+        
+        step_start = time.time()
+        logger.info(f"[BAML] Ensuring client is initialized...")
         self._ensure_client()
+        logger.info(f"[BAML] Client ready in {time.time() - step_start:.2f}s, client={'available' if self._client else 'STUB'}")
         
         if self._client:
-            result = await self._client.EnhancePrompt(
-                prompt=prompt,
-                analysis=analysis,
-                best_practices=best_practices,
-            )
-            return self._convert_enhanced(result)
+            step_start = time.time()
+            logger.info(f"[BAML] Calling EnhancePrompt via BAML client...")
+            try:
+                result = await self._client.EnhancePrompt(
+                    prompt=prompt,
+                    analysis=analysis,
+                    best_practices=best_practices,
+                )
+                logger.info(f"[BAML] EnhancePrompt returned in {time.time() - step_start:.2f}s")
+                return self._convert_enhanced(result)
+            except Exception as e:
+                logger.error(f"[BAML] EnhancePrompt FAILED after {time.time() - step_start:.2f}s: {type(e).__name__}: {e}")
+                import traceback
+                logger.error(f"[BAML] Traceback:\n{traceback.format_exc()}")
+                raise
         else:
+            logger.warning(f"[BAML] Using stub implementation (no BAML client)")
             return self._stub_enhance(prompt)
     
     async def judge(
@@ -238,6 +262,108 @@ class BAMLPromptProcessor:
         report = await self.judge(prompt, enhanced.enhanced)
         
         return analysis, enhanced, report
+    
+    async def session_evaluate(
+        self,
+        session_id: str,
+        evaluations: list,  # List of EvaluationReport objects
+    ):
+        """
+        Evaluate all prompts in a session.
+        
+        Args:
+            session_id: Session identifier.
+            evaluations: List of individual evaluation reports.
+            
+        Returns:
+            SessionEvaluationReport with aggregate analysis.
+        """
+        import time
+        
+        logger.info(f"[BAML] session_evaluate() called for session {session_id[:8]}... with {len(evaluations)} evaluations")
+        
+        step_start = time.time()
+        self._ensure_client()
+        
+        if self._client:
+            logger.info(f"[BAML] Calling EvaluateSession via BAML client...")
+            try:
+                result = await self._client.EvaluateSession(
+                    session_id=session_id,
+                    evaluations=evaluations,
+                )
+                logger.info(f"[BAML] EvaluateSession returned in {time.time() - step_start:.2f}s")
+                return result
+            except Exception as e:
+                logger.error(f"[BAML] EvaluateSession FAILED: {type(e).__name__}: {e}")
+                raise
+        else:
+            # Return a stub session evaluation
+            logger.warning(f"[BAML] Using stub session evaluation (no BAML client)")
+            return self._stub_session_evaluate(session_id, evaluations)
+    
+    async def estimate_cost_savings(
+        self,
+        prompt_count: int,
+        average_original_score: float,
+        average_enhanced_score: float,
+        average_prompt_length: int = 200,
+    ):
+        """
+        Estimate cost savings using LLM reasoning based on research.
+        
+        Args:
+            prompt_count: Number of prompts in session.
+            average_original_score: Avg score of original prompts (0-1).
+            average_enhanced_score: Avg score of enhanced prompts (0-1).
+            average_prompt_length: Avg prompt length in characters.
+            
+        Returns:
+            CostSavingsEstimate with LLM-reasoned savings.
+        """
+        import time
+        
+        improvement_delta = average_enhanced_score - average_original_score
+        logger.info(f"[BAML] estimate_cost_savings() for {prompt_count} prompts, improvement={improvement_delta:.2f}")
+        
+        step_start = time.time()
+        self._ensure_client()
+        
+        if self._client:
+            logger.info(f"[BAML] Calling EstimateCostSavings via BAML client...")
+            try:
+                # Create SessionMetrics object for BAML
+                from supernova.baml_client.types import SessionMetrics
+                
+                metrics = SessionMetrics(
+                    prompt_count=prompt_count,
+                    average_original_score=average_original_score,
+                    average_enhanced_score=average_enhanced_score,
+                    improvement_delta=improvement_delta,
+                    average_prompt_length=average_prompt_length,
+                )
+                
+                result = await self._client.EstimateCostSavings(metrics=metrics)
+                logger.info(f"[BAML] EstimateCostSavings returned in {time.time() - step_start:.2f}s: {result.estimated_iterations_saved} iterations, ${result.estimated_cost_savings_usd:.3f}")
+                return result
+            except Exception as e:
+                logger.error(f"[BAML] EstimateCostSavings FAILED: {type(e).__name__}: {e}")
+                # Fall back to simple heuristic
+                return self._stub_cost_savings(prompt_count, improvement_delta)
+        else:
+            logger.warning(f"[BAML] Using stub cost savings (no BAML client)")
+            return self._stub_cost_savings(prompt_count, improvement_delta)
+    
+    def _stub_cost_savings(self, prompt_count: int, improvement_delta: float):
+        """Fallback cost savings calculation."""
+        class StubCostSavings:
+            def __init__(self):
+                self.estimated_iterations_saved = int(improvement_delta * prompt_count * 2)
+                self.estimated_tokens_saved = self.estimated_iterations_saved * 1500
+                self.estimated_cost_savings_usd = round(self.estimated_iterations_saved * 0.06, 3)
+                self.reasoning = "Fallback calculation: improvement_delta * prompt_count * 2 iterations, $0.06 per iteration"
+                self.confidence = "low"
+        return StubCostSavings()
     
     # Conversion methods (for BAML-generated types to our types)
     def _convert_analysis(self, result: Any) -> PromptAnalysis:
@@ -296,6 +422,28 @@ class BAMLPromptProcessor:
             verdict="unchanged",
             summary="Stub evaluation - BAML client not available",
         )
+    
+    def _stub_session_evaluate(
+        self,
+        session_id: str,
+        evaluations: list,
+    ):
+        """Stub session evaluation for testing without BAML."""
+        # Create a simple mock object with required attributes
+        class StubSessionReport:
+            def __init__(self):
+                self.session_id = session_id
+                self.prompt_count = len(evaluations)
+                self.average_original_score = sum(e.original_score for e in evaluations) / len(evaluations) if evaluations else 0.0
+                self.average_enhanced_score = sum(e.enhanced_score for e in evaluations) / len(evaluations) if evaluations else 0.0
+                self.average_improvement = self.average_enhanced_score - self.average_original_score
+                self.best_improvement = None
+                self.worst_result = None
+                self.patterns_identified = ["Stub analysis - BAML client not available"]
+                self.session_recommendations = ["Run baml-cli generate for real session evaluation"]
+                self.overall_verdict = "Stub evaluation"
+        
+        return StubSessionReport()
 
 
 class BAMLStreamingProcessor:

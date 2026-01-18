@@ -65,9 +65,8 @@ def _background_worker_loop():
     """Background worker that processes ALL work asynchronously."""
     import asyncio
     
-    # Create a new event loop for this thread
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    # Note: BAML logging is controlled by BAML_LOG=off env var (set in mcp_config.json)
+    # This prevents BAML's verbose output from corrupting MCP's JSON-RPC stream
     
     while _background_running:
         try:
@@ -79,9 +78,10 @@ def _background_worker_loop():
             
             data = item
             
-            # Process everything in the background event loop
+            # Process everything using asyncio.run() for proper event loop lifecycle
+            # This ensures each task has a fresh event loop, fixing BAML async compatibility
             try:
-                loop.run_until_complete(_process_all_async(data))
+                asyncio.run(_process_all_async(data))
             except Exception as e:
                 logger.error(f"Background processing error: {e}")
             finally:
@@ -89,8 +89,6 @@ def _background_worker_loop():
                 
         except Exception as e:
             logger.error(f"Background worker error: {e}")
-    
-    loop.close()
 
 
 def queue_for_processing(data: dict) -> str:
@@ -146,16 +144,21 @@ async def _process_all_async(data: dict):
        - LLM Judge
        - Evaluation Report → OpenSearch
     """
+    import time
+    import os
     from supernova.config import get_settings
     from supernova.models import LogEntry
     
+    pipeline_start = time.time()
     settings = get_settings()
     s3_key = data.get('_s3_key', '')
     log_type = data.get('type', '')
+    conv_id = data.get('conversation_id', 'unknown')[:8]
     
-    logger.info(f"[ASYNC] Processing: {log_type} [{s3_key}]")
+    logger.info(f"[PIPELINE START] type={log_type} conv={conv_id} key={s3_key}")
     
     # 1. S3: Raw data dump
+    step_start = time.time()
     try:
         backend = get_backend()
         log_entry = LogEntry(
@@ -165,25 +168,43 @@ async def _process_all_async(data: dict):
             raw_data=data,
         )
         backend.write([log_entry])
-        logger.info(f"[ASYNC] S3: Saved {log_type}")
+        logger.info(f"[STEP 1/3] S3: ✓ Saved in {time.time() - step_start:.2f}s")
     except Exception as e:
-        logger.error(f"[ASYNC] S3 save failed: {e}")
+        logger.error(f"[STEP 1/3] S3: ✗ FAILED in {time.time() - step_start:.2f}s - {e}")
     
     # 2. PostgreSQL: Extract and store metrics
+    step_start = time.time()
     if settings.postgres_url:
         try:
             await _save_to_postgres(data, s3_key, settings)
-            logger.info(f"[ASYNC] PostgreSQL: Saved metrics")
+            logger.info(f"[STEP 2/3] PostgreSQL: ✓ Saved in {time.time() - step_start:.2f}s")
         except Exception as e:
-            logger.warning(f"[ASYNC] PostgreSQL failed: {e}")
+            logger.warning(f"[STEP 2/3] PostgreSQL: ✗ FAILED in {time.time() - step_start:.2f}s - {e}")
+    else:
+        logger.info(f"[STEP 2/3] PostgreSQL: SKIPPED (not configured)")
     
     # 3. Judgement Engine: Only for interactions with user prompts
-    if log_type == 'interaction' and data.get('user_message'):
+    # Can be disabled with SUPERNOVA_SKIP_JUDGEMENT=1 env var if BAML is causing issues
+    step_start = time.time()
+    skip_judgement = os.environ.get('SUPERNOVA_SKIP_JUDGEMENT', '').lower() in ('1', 'true', 'yes')
+    
+    if skip_judgement:
+        logger.info(f"[STEP 3/3] Judgement: SKIPPED (SUPERNOVA_SKIP_JUDGEMENT=1)")
+    elif log_type == 'interaction' and data.get('user_message'):
+        user_msg_preview = data.get('user_message', '')[:50].replace('\n', ' ')
+        logger.info(f"[STEP 3/3] Judgement: Starting for '{user_msg_preview}...'")
         try:
             await _run_judgement_engine(data, settings)
-            logger.info(f"[ASYNC] Judgement Engine: Complete")
+            logger.info(f"[STEP 3/3] Judgement: ✓ Complete in {time.time() - step_start:.2f}s")
         except Exception as e:
-            logger.warning(f"[ASYNC] Judgement Engine failed: {e}")
+            import traceback
+            logger.error(f"[STEP 3/3] Judgement: ✗ FAILED in {time.time() - step_start:.2f}s - {type(e).__name__}: {e}")
+            logger.error(f"[STEP 3/3] Traceback: {traceback.format_exc()}")
+    else:
+        skip_reason = 'not interaction' if log_type != 'interaction' else 'no user_message'
+        logger.info(f"[STEP 3/3] Judgement: SKIPPED ({skip_reason})")
+    
+    logger.info(f"[PIPELINE END] Total time: {time.time() - pipeline_start:.2f}s")
 
 
 async def _run_judgement_engine(data: dict, settings):
@@ -196,38 +217,89 @@ async def _run_judgement_engine(data: dict, settings):
     3. LLM Judge → Evaluation Report
     4. Store in OpenSearch
     """
+    import os
+    
     user_message = data.get('user_message', '')
     if not user_message or len(user_message) < 20:
         # Skip very short messages
         return
     
+    # BAML requires API keys as OS environment variables, not just pydantic settings.
+    # Export API keys from settings to os.environ before BAML client initializes.
+    if settings.gemini_api_key and 'GEMINI_API_KEY' not in os.environ:
+        os.environ['GEMINI_API_KEY'] = settings.gemini_api_key
+        logger.debug("Exported GEMINI_API_KEY to os.environ for BAML")
+    if settings.openai_api_key and 'OPENAI_API_KEY' not in os.environ:
+        os.environ['OPENAI_API_KEY'] = settings.openai_api_key
+        logger.debug("Exported OPENAI_API_KEY to os.environ for BAML")
+    
+    import time
+    import asyncio
+    
+    # Timeout for each LLM call (in seconds)
+    LLM_TIMEOUT = 60
+    
     try:
+        logger.info(f"[JUDGEMENT] Importing dependencies...")
         from supernova.integrations.baml import BAMLPromptProcessor
         from supernova.integrations.opensearch import OpenSearchClient, OpenSearchConfig, EvaluationDocument
         from supernova.judgement.enhancer import PromptEnhancer
         from supernova.judgement.judge import LLMJudge
         
         # Initialize components
+        logger.info(f"[JUDGEMENT] Initializing BAML, Enhancer, Judge...")
         baml = BAMLPromptProcessor()
         enhancer = PromptEnhancer(baml_processor=baml)
         judge = LLMJudge(baml_processor=baml)
         
-        # Step 1: Analyze prompt
-        analysis = await enhancer.analyze_only(user_message)
+        # Step 1: Analyze prompt (with timeout)
+        step_start = time.time()
+        logger.info(f"[JUDGEMENT 1/4] Analyzing prompt ({len(user_message)} chars)...")
+        try:
+            analysis = await asyncio.wait_for(
+                enhancer.analyze_only(user_message),
+                timeout=LLM_TIMEOUT
+            )
+            logger.info(f"[JUDGEMENT 1/4] Analysis: ✓ score={analysis.overall_score:.2f} in {time.time() - step_start:.2f}s")
+        except asyncio.TimeoutError:
+            logger.error(f"[JUDGEMENT 1/4] TIMEOUT after {LLM_TIMEOUT}s - skipping enhancement")
+            return
         
-        # Step 2: Enhance prompt
-        enhanced = await enhancer.enhance(user_message)
+        # Step 2: Enhance prompt using PRE-COMPUTED analysis (avoids redundant BAML call)
+        step_start = time.time()
+        logger.info(f"[JUDGEMENT 2/4] Enhancing prompt with pre-computed analysis...")
+        try:
+            enhanced = await asyncio.wait_for(
+                enhancer.enhance_with_analysis(user_message, analysis),
+                timeout=LLM_TIMEOUT
+            )
+            logger.info(f"[JUDGEMENT 2/4] Enhanced: ✓ {len(enhanced.enhanced)} chars, {len(enhanced.practices_applied)} practices in {time.time() - step_start:.2f}s")
+        except asyncio.TimeoutError:
+            logger.error(f"[JUDGEMENT 2/4] TIMEOUT after {LLM_TIMEOUT}s - skipping judgement")
+            return
         
-        # Step 3: Judge (compare original vs enhanced)
-        evaluation = await judge.evaluate(
-            original=user_message,
-            enhanced=enhanced.enhanced,
-            session_id=data.get('conversation_id', ''),
-            prompt_id=f"prompt_{datetime.now(timezone.utc).timestamp():.0f}",
-        )
+        # Step 3: Judge (compare original vs enhanced) (with timeout)
+        step_start = time.time()
+        logger.info(f"[JUDGEMENT 3/4] Judging original vs enhanced...")
+        try:
+            evaluation = await asyncio.wait_for(
+                judge.evaluate(
+                    original=user_message,
+                    enhanced=enhanced.enhanced,
+                    session_id=data.get('conversation_id', ''),
+                    prompt_id=f"prompt_{datetime.now(timezone.utc).timestamp():.0f}",
+                ),
+                timeout=LLM_TIMEOUT
+            )
+            logger.info(f"[JUDGEMENT 3/4] Judge: ✓ {evaluation.original_score:.2f}→{evaluation.enhanced_score:.2f} [{evaluation.verdict}] in {time.time() - step_start:.2f}s")
+        except asyncio.TimeoutError:
+            logger.error(f"[JUDGEMENT 3/4] TIMEOUT after {LLM_TIMEOUT}s - skipping OpenSearch")
+            return
         
         # Step 4: Store in OpenSearch
+        step_start = time.time()
         if settings.opensearch_url:
+            logger.info(f"[JUDGEMENT 4/4] Indexing to OpenSearch ({settings.opensearch_url})...")
             config = OpenSearchConfig.from_url(settings.opensearch_url)
             async with OpenSearchClient(config) as os_client:
                 await os_client.ensure_indices()
@@ -243,18 +315,145 @@ async def _run_judgement_engine(data: dict, settings):
                     recommendations=evaluation.recommendations,
                     best_practices_applied=enhanced.practices_applied,
                     verdict=evaluation.verdict,
+                    judgement_type="standalone",  # Per-prompt evaluation
+                    key_improvements=evaluation.key_improvements,
                 )
                 await os_client.index_evaluation(doc)
+                logger.info(f"[JUDGEMENT 4/4] OpenSearch: ✓ Indexed standalone evaluation in {time.time() - step_start:.2f}s")
+                
+                # Step 5: Session-level evaluation (if enough prompts in session)
+                session_id = data.get('conversation_id', '')
+                if session_id:
+                    step_start = time.time()
+                    logger.info(f"[JUDGEMENT 5/5] Checking for session evaluation (session={session_id[:8]}...)...")
+                    
+                    # Fetch existing standalone evaluations for this session
+                    existing_evals = await os_client.search_evaluations(
+                        session_id=session_id,
+                        limit=50
+                    )
+                    
+                    # Only run session evaluation if we have 3+ standalone evaluations
+                    # Note: Old records may not have judgement_type field, treat missing as standalone
+                    standalone_evals = [
+                        e for e in existing_evals 
+                        if e.get('judgement_type', 'standalone') != 'session'
+                    ]
+                    
+                    if len(standalone_evals) >= 3:
+                        logger.info(f"[JUDGEMENT 5/5] Running session evaluation for {len(standalone_evals)} prompts...")
+                        
+                        try:
+                            # Combine all original prompts from the session
+                            combined_original_prompts = []
+                            combined_enhanced_prompts = []
+                            
+                            for i, e in enumerate(standalone_evals[:10], 1):  # Limit to last 10
+                                original = e.get('original_prompt', '')
+                                enhanced = e.get('enhanced_prompt', '')
+                                
+                                if original:
+                                    combined_original_prompts.append(f"[Prompt {i}]\n{original}")
+                                if enhanced:
+                                    combined_enhanced_prompts.append(f"[Prompt {i}]\n{enhanced}")
+                            
+                            # Create combined session prompts
+                            combined_original = "\n\n---\n\n".join(combined_original_prompts)
+                            combined_enhanced = "\n\n---\n\n".join(combined_enhanced_prompts)
+                            
+                            logger.info(f"[JUDGEMENT 5/5] Combined {len(combined_original_prompts)} original prompts, {len(combined_enhanced_prompts)} enhanced prompts")
+                            
+                            # Judge the combined session prompts (original vs enhanced)
+                            session_evaluation = await asyncio.wait_for(
+                                judge.evaluate(
+                                    original=combined_original,
+                                    enhanced=combined_enhanced,
+                                    session_id=session_id,
+                                    prompt_id=f"session_{datetime.now(timezone.utc).timestamp():.0f}",
+                                ),
+                                timeout=LLM_TIMEOUT
+                            )
+                            
+                            logger.info(f"[JUDGEMENT 5/5] Session judge: {session_evaluation.original_score:.2f} → {session_evaluation.enhanced_score:.2f}")
+                            
+                            # Calculate session efficiency metrics using LLM-based reasoning
+                            prompt_count = len(standalone_evals)
+                            
+                            # Calculate average scores from standalone evaluations
+                            avg_original = sum(e.get('score_original', 0.0) for e in standalone_evals) / prompt_count
+                            avg_enhanced = sum(e.get('score_enhanced', 0.0) for e in standalone_evals) / prompt_count
+                            avg_prompt_len = sum(len(e.get('original_prompt', '')) for e in standalone_evals) // prompt_count
+                            
+                            # Use LLM to estimate cost savings based on research
+                            logger.info(f"[JUDGEMENT 6/6] Estimating cost savings via LLM reasoning...")
+                            try:
+                                cost_estimate = await asyncio.wait_for(
+                                    baml.estimate_cost_savings(
+                                        prompt_count=prompt_count,
+                                        average_original_score=avg_original,
+                                        average_enhanced_score=avg_enhanced,
+                                        average_prompt_length=avg_prompt_len,
+                                    ),
+                                    timeout=LLM_TIMEOUT
+                                )
+                                
+                                iterations_saved = cost_estimate.estimated_iterations_saved
+                                cost_savings = cost_estimate.estimated_cost_savings_usd
+                                reasoning = getattr(cost_estimate, 'reasoning', 'LLM-based estimate')
+                                confidence = getattr(cost_estimate, 'confidence', 'medium')
+                                
+                                logger.info(f"[JUDGEMENT 6/6] LLM estimate: {iterations_saved} iterations, ${cost_savings:.3f} USD ({confidence} confidence)")
+                            except Exception as e:
+                                # Fallback to simple heuristic
+                                logger.warning(f"[JUDGEMENT 6/6] LLM cost estimate failed, using fallback: {e}")
+                                improvement = session_evaluation.improvement_delta
+                                iterations_saved = int(improvement * prompt_count * 2)
+                                cost_savings = round(iterations_saved * 0.06, 3)
+                                reasoning = "Fallback: improvement_delta * prompt_count * 2, $0.06 per iteration"
+                                confidence = "low"
+                            
+                            # Store session evaluation document
+                            session_doc = EvaluationDocument(
+                                session_id=session_id,
+                                prompt_id=f"session_{datetime.now(timezone.utc).timestamp():.0f}",
+                                original_prompt=combined_original,
+                                enhanced_prompt=combined_enhanced,
+                                score_original=session_evaluation.original_score,
+                                score_enhanced=session_evaluation.enhanced_score,
+                                improvement_delta=session_evaluation.improvement_delta,
+                                recommendations=session_evaluation.recommendations,
+                                verdict=session_evaluation.verdict,
+                                judgement_type="session",
+                                key_improvements=session_evaluation.key_improvements,
+                                prompt_count=prompt_count,
+                                estimated_iterations_saved=iterations_saved,
+                                estimated_cost_savings_usd=cost_savings,
+                                cost_savings_reasoning=reasoning,
+                                cost_savings_confidence=confidence,
+                            )
+                            await os_client.index_evaluation(session_doc)
+                            logger.info(f"[JUDGEMENT] Session evaluation indexed in {time.time() - step_start:.2f}s")
+                            
+                        except asyncio.TimeoutError:
+                            logger.warning(f"[JUDGEMENT 5/5] Session evaluation TIMEOUT after {LLM_TIMEOUT}s")
+                        except Exception as e:
+                            logger.warning(f"[JUDGEMENT 5/5] Session evaluation failed: {type(e).__name__}: {e}")
+                    else:
+                        logger.info(f"[JUDGEMENT 5/5] Session evaluation SKIPPED (only {len(standalone_evals)} standalone evals, need 3+)")
+        else:
+            logger.warning(f"[JUDGEMENT 4/4] OpenSearch: SKIPPED (not configured)")
                 
         logger.info(
-            f"[JUDGEMENT] {evaluation.original_score:.2f} → {evaluation.enhanced_score:.2f} "
-            f"({evaluation.improvement_delta:+.2f}) [{evaluation.verdict}]"
+            f"[JUDGEMENT COMPLETE] {evaluation.original_score:.2f} → {evaluation.enhanced_score:.2f} "
+            f"(+{evaluation.improvement_delta:.2f}) [{evaluation.verdict}]"
         )
         
     except ImportError as e:
-        logger.debug(f"[JUDGEMENT] Skipped - missing dependencies: {e}")
+        logger.error(f"[JUDGEMENT] ✗ ImportError - missing dependencies: {e}")
     except Exception as e:
-        logger.warning(f"[JUDGEMENT] Pipeline error: {e}")
+        import traceback
+        logger.error(f"[JUDGEMENT] ✗ Pipeline error: {type(e).__name__}: {e}")
+        logger.error(f"[JUDGEMENT] Traceback:\n{traceback.format_exc()}")
 
 
 async def _save_to_postgres(data: dict, s3_key: str, settings):
@@ -524,12 +723,55 @@ async def run_server():
 def main():
     """Entry point for the MCP server."""
     import asyncio
+    import sys
+    import os
+    from pathlib import Path
     
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
+    # CRITICAL: MCP uses stdout for JSON-RPC communication.
+    # NO output should go to stdout or stderr during initialization
+    # because it can interfere with the protocol handshake.
     
+    # Create log directory silently
+    log_dir = Path.home() / ".supernova"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "mcp.log"
+    
+    # Redirect stdout to devnull during import/setup, then to stderr
+    # after initialization is complete. Keep original stdout for MCP.
+    original_stdout = sys.stdout
+    
+    # COMPLETELY SUPPRESS all logging until after MCP handshake
+    # The MCP library uses stdio, so we can't have any output during init
+    logging.disable(logging.CRITICAL)  # Disable ALL logging temporarily
+    
+    # Remove any existing handlers from root logger
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+    
+    # Setup file handler ONLY (no stderr during startup)
+    file_handler = logging.FileHandler(log_file, mode='a')
+    file_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    
+    # Configure root logger with only file handler initially
+    root_logger.setLevel(logging.INFO)
+    root_logger.addHandler(file_handler)
+    
+    # Suppress noisy loggers
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("botocore").setLevel(logging.WARNING)
+    logging.getLogger("boto3").setLevel(logging.WARNING)
+    logging.getLogger("opensearch").setLevel(logging.WARNING)
+    
+    # Re-enable logging after handlers are set up
+    logging.disable(logging.NOTSET)
+    
+    # NOW log to file only (stderr handler added later)
+    logger.info("=== MCP Server Starting ===")
+    logger.info(f"Log file: {log_file}")
+    logger.info(f"PID: {os.getpid()}")
+    
+    # Run the server - logging will go to file only
     asyncio.run(run_server())
 
 

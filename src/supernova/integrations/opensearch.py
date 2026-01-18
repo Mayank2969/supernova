@@ -63,6 +63,17 @@ class EvaluationDocument:
     best_practices_applied: list[str] = field(default_factory=list)
     verdict: str = "unchanged"  # improved | unchanged | degraded
     
+    # Judgement metadata
+    judgement_type: str = "standalone"  # standalone | session
+    key_improvements: list[str] = field(default_factory=list)
+    
+    # Session efficiency metrics (only for judgement_type="session")
+    prompt_count: int = 0  # Number of prompts in session
+    estimated_iterations_saved: int = 0  # Iterations saved with better prompts
+    estimated_cost_savings_usd: float = 0.0  # Estimated $ saved
+    cost_savings_reasoning: str = ""  # LLM's explanation of calculation
+    cost_savings_confidence: str = ""  # low | medium | high
+    
     # Timestamps
     created_at: datetime = field(default_factory=datetime.utcnow)
     
@@ -80,6 +91,13 @@ class EvaluationDocument:
             "recommendations": self.recommendations,
             "best_practices_applied": self.best_practices_applied,
             "verdict": self.verdict,
+            "judgement_type": self.judgement_type,
+            "key_improvements": self.key_improvements,
+            "prompt_count": self.prompt_count,
+            "estimated_iterations_saved": self.estimated_iterations_saved,
+            "estimated_cost_savings_usd": self.estimated_cost_savings_usd,
+            "cost_savings_reasoning": self.cost_savings_reasoning,
+            "cost_savings_confidence": self.cost_savings_confidence,
             "created_at": self.created_at.isoformat(),
         }
 
@@ -145,6 +163,11 @@ class OpenSearchClient:
                     "recommendations": {"type": "text"},
                     "best_practices_applied": {"type": "keyword"},
                     "verdict": {"type": "keyword"},
+                    "judgement_type": {"type": "keyword"},
+                    "key_improvements": {"type": "text"},
+                    "prompt_count": {"type": "integer"},
+                    "estimated_iterations_saved": {"type": "integer"},
+                    "estimated_cost_savings_usd": {"type": "float"},
                     "created_at": {"type": "date"},
                 }
             },
