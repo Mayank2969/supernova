@@ -24,7 +24,7 @@ Supernova evaluates and enhances LLM prompts through a multi-stage pipeline:
 
 ```mermaid
 flowchart TD
-    subgraph Current["Current Implementation"]
+    subgraph Current["Current Implementation"] 
         AG[AI Assistant - Antigravity] --> MH[MCP Handler]
         MH --> MCP[SuperNova MCP Server]
     end

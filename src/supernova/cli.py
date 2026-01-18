@@ -117,18 +117,12 @@ def mcp(
                 }
             }
         }
-    """
-    # MCP servers use stdio for JSON-RPC, so we can't print to stdout
-    # Logging goes to stderr which is fine
-    import sys
-    import logging
     
-    # Configure logging to stderr only
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        stream=sys.stderr,
-    )
+    Logs go to: ~/.supernova/mcp.log
+    """
+    # MCP servers use stdio for JSON-RPC
+    # DO NOT setup logging here - mcp_server.main() handles it to avoid corrupting the protocol
+    # Logs go to ~/.supernova/mcp.log only (not stderr during init)
     
     from supernova.mcp_server import main as run_mcp
     run_mcp()

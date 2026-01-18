@@ -17,11 +17,13 @@ client<llm> GPT4oMini {
   }
 }
 
-// Fallback strategy: try Gemini first, then GPT-4o-mini
+// Use Gemini only (no OpenAI fallback)
 client<llm> DefaultLLM {
-  provider fallback
+  provider google-ai
+  retry_policy DefaultRetry
   options {
-    strategy [GeminiFlash, GPT4oMini]
+    model "gemini-2.0-flash"
+    api_key env.GEMINI_API_KEY
   }
 }
 
