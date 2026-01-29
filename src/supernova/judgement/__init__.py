@@ -1,3 +1,15 @@
 """Prompt judgement engine for Supernova."""
 
-__all__ = []
+from supernova.judgement.cross_session import (
+    CrossSessionConfig,
+    CrossSessionEnhancer,
+    CrossSessionComparison,
+    CrossSessionComparisonPipeline,
+)
+
+__all__ = [
+    "CrossSessionConfig",
+    "CrossSessionEnhancer",
+    "CrossSessionComparison",
+    "CrossSessionComparisonPipeline",
+]

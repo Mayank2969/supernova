@@ -5,7 +5,16 @@ from typing import Optional
 from functools import lru_cache
 
 from pydantic import Field
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Calculate project root from this file's location
+# config.py is at: src/supernova/config.py
+# project root is: ../../.. from this file
+_CONFIG_FILE = Path(__file__).resolve()
+_PACKAGE_DIR = _CONFIG_FILE.parent  # src/supernova/
+_PROJECT_ROOT = _PACKAGE_DIR.parent.parent  # supernova/
+_ENV_FILE = _PROJECT_ROOT / ".env"
 
 
 class Settings(BaseSettings):
@@ -40,6 +49,18 @@ class Settings(BaseSettings):
     opensearch_password: Optional[str] = Field(default=None, validation_alias="SUPERNOVA_OPENSEARCH_PASS")
     opensearch_use_ssl: bool = Field(default=False, validation_alias="SUPERNOVA_OPENSEARCH_SSL")
     
+    # Neo4j settings (for cross-session memory graph)
+    neo4j_uri: str = Field(default="bolt://localhost:7687", validation_alias="SUPERNOVA_NEO4J_URI")
+    neo4j_user: str = Field(default="neo4j", validation_alias="SUPERNOVA_NEO4J_USER")
+    neo4j_password: str = Field(default="supernova123", validation_alias="SUPERNOVA_NEO4J_PASSWORD")
+    
+    # ChromaDB settings (for cross-session memory vectors)
+    # Uses ~/.supernova/chromadb by default (absolute path to avoid permission issues)
+    chroma_persist_dir: str = Field(
+        default=str(Path.home() / ".supernova" / "chromadb"), 
+        validation_alias="SUPERNOVA_CHROMA_DIR"
+    )
+    
     # LLM Provider settings
     llm_provider: str = Field(default="gemini", validation_alias="SUPERNOVA_LLM_PROVIDER")
     gemini_api_key: Optional[str] = Field(default=None, validation_alias="GEMINI_API_KEY")
@@ -66,10 +87,10 @@ class Settings(BaseSettings):
         default=Path.home() / ".supernova" / "logs",
     )
     
-    model_config = {
-        "env_file": ".env",
-        "extra": "ignore",
-    }
+    model_config = SettingsConfigDict(
+        env_file=str(_ENV_FILE) if _ENV_FILE.exists() else ".env",
+        extra="ignore",
+    )
 
 
 @lru_cache()
