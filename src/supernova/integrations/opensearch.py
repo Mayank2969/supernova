@@ -49,6 +49,9 @@ class EvaluationDocument:
     # Original and enhanced prompts
     original_prompt: str = ""
     enhanced_prompt: str = ""
+    cross_session_enhanced_prompt: str = ""  # Enhanced with cross-session context
+    cross_session_score: float = 0.0         # Score for cross-session version
+    cross_session_context_count: int = 0     # Number of memories used from other sessions
     
     # Scores
     score_original: float = 0.0
@@ -84,6 +87,9 @@ class EvaluationDocument:
             "prompt_id": self.prompt_id,
             "original_prompt": self.original_prompt,
             "enhanced_prompt": self.enhanced_prompt,
+            "cross_session_enhanced_prompt": self.cross_session_enhanced_prompt,
+            "cross_session_score": self.cross_session_score,
+            "cross_session_context_count": self.cross_session_context_count,
             "score_original": self.score_original,
             "score_enhanced": self.score_enhanced,
             "improvement_delta": self.improvement_delta,
@@ -156,6 +162,9 @@ class OpenSearchClient:
                     "prompt_id": {"type": "keyword"},
                     "original_prompt": {"type": "text", "analyzer": "standard"},
                     "enhanced_prompt": {"type": "text", "analyzer": "standard"},
+                    "cross_session_enhanced_prompt": {"type": "text", "analyzer": "standard"},
+                    "cross_session_score": {"type": "float"},
+                    "cross_session_context_count": {"type": "integer"},
                     "score_original": {"type": "float"},
                     "score_enhanced": {"type": "float"},
                     "improvement_delta": {"type": "float"},

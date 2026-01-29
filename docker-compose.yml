@@ -109,10 +109,29 @@ services:
       postgres:
         condition: service_healthy
 
+  # ========== Neo4j (Graph Memory) ==========
+  neo4j:
+    image: neo4j:community
+    container_name: supernova-neo4j
+    ports:
+      - "7474:7474"   # HTTP (Browser)
+      - "7687:7687"   # Bolt (Driver)
+    environment:
+      - NEO4J_AUTH=neo4j/supernova123
+      - NEO4J_PLUGINS=["apoc"]
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:7474"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
 volumes:
   minio_data:
   postgres_data:
   opensearch_data:
   pgadmin_data:
+  neo4j_data:
 
 

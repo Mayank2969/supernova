@@ -42,69 +42,90 @@ def get_backend():
 # Background processing queue and thread
 import queue
 import threading
+from supernova.utils.scrubber import scrub
+from supernova.utils.persistence import DiskQueue
 
 _background_queue: queue.Queue = queue.Queue()
-_background_thread: threading.Thread = None
+_disk_queue: Optional[DiskQueue] = None
+_memory: Optional[object] = None  # Global singleton (typed as object to avoid circular import)
+_background_thread: Optional[threading.Thread] = None
 _background_running = False
 
 
 def _start_background_worker():
     """Start the background worker thread if not already running."""
-    global _background_thread, _background_running
+    global _background_thread, _background_running, _disk_queue, _memory
     
     if _background_running:
         return
     
+    # Initialize persistent disk queue
+    from supernova.config import get_settings
+    settings = get_settings()
+    db_path = Path.home() / ".supernova" / "queue.db"
+    _disk_queue = DiskQueue(db_path)
+    
+    # Initialize global memory (heavy load)
+    try:
+        from supernova.memory.memory import SemanticMemory
+        _memory = SemanticMemory()
+    except Exception as e:
+        logger.warning(f"Failed to initialize SemanticMemory: {e}")
+    
     _background_running = True
     _background_thread = threading.Thread(target=_background_worker_loop, daemon=True)
     _background_thread.start()
-    logger.info("Background worker thread started")
+    logger.info(f"Background worker thread started with persistent queue at {db_path}")
 
 
 def _background_worker_loop():
     """Background worker that processes ALL work asynchronously."""
     import asyncio
+    import time
     
     # Note: BAML logging is controlled by BAML_LOG=off env var (set in mcp_config.json)
     # This prevents BAML's verbose output from corrupting MCP's JSON-RPC stream
     
     while _background_running:
         try:
-            # Wait for items with timeout to allow clean shutdown
-            try:
-                item = _background_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            
-            data = item
-            
-            # Process everything using asyncio.run() for proper event loop lifecycle
-            # This ensures each task has a fresh event loop, fixing BAML async compatibility
-            try:
-                asyncio.run(_process_all_async(data))
-            except Exception as e:
-                logger.error(f"Background processing error: {e}")
-            finally:
-                _background_queue.task_done()
+            # Pop from persistent disk queue
+            if _disk_queue:
+                items = _disk_queue.pop(limit=1)
+                if not items:
+                    time.sleep(1.0) # Wait for new work
+                    continue
+                
+                item = items[0]
+                entry_id = item["id"]
+                data = item["data"]
+                
+                # Process everything using asyncio.run() for proper event loop lifecycle
+                try:
+                    asyncio.run(_process_all_async(data))
+                    _disk_queue.complete(entry_id) # Durability: Only delete after success
+                except Exception as e:
+                    logger.error(f"Background processing error (entry {entry_id}): {e}")
+                    _disk_queue.fail(entry_id) # Retry later
+                    time.sleep(2.0) # Backoff
                 
         except Exception as e:
             logger.error(f"Background worker error: {e}")
+            time.sleep(1.0)
 
 
 def queue_for_processing(data: dict) -> str:
     """
-    Queue data for async processing - WEBHOOK PATTERN.
+    Queue data for async processing - PERSISTENT WEBHOOK PATTERN.
     
     This is the main entry point. It:
-    1. ACKs immediately (returns right away)
-    2. Queues ALL work for background processing
-    
-    Background work includes:
-    - S3 dump (raw data)
-    - PostgreSQL (metrics extraction)
-    - Judgement Engine (LLM reasoning + BAML + Judge)
-    - OpenSearch (evaluation reports)
+    1. Redacts sensitive info (PII/Secrets)
+    2. PERSISTS to local DiskQueue (SQLite)
+    3. ACKs immediately (returns right away)
+    4. Queues ALL work for background processing
     """
+    # 1. Privacy: Scrub sensitive information before it touches any store
+    data = scrub(data)
+    
     # Generate key for tracking
     now = datetime.now(timezone.utc)
     conversation_id = data.get('conversation_id', 'unknown')
@@ -117,9 +138,14 @@ def queue_for_processing(data: dict) -> str:
     # Start background worker if needed
     _start_background_worker()
     
-    # Queue for background processing (fire-and-forget)
-    _background_queue.put(data.copy())
-    logger.info(f"Queued for async processing: {data.get('type', 'unknown')} [{key}]")
+    # 2. Durability: Persist to local disk queue (SQLite) immediately
+    # This ensures data is not lost if the process crashes before Step 1 (S3 write)
+    if _disk_queue:
+        _disk_queue.push(data)
+    else:
+        logger.error("DiskQueue not initialized! Data may be lost.")
+    
+    logger.info(f"Persisted to DiskQueue for async processing: {data.get('type', 'unknown')} [{key}]")
     
     # Return immediately - don't wait for anything
     return key
@@ -273,14 +299,67 @@ async def _run_judgement_engine(data: dict, settings):
                 enhancer.enhance_with_analysis(user_message, analysis),
                 timeout=LLM_TIMEOUT
             )
-            logger.info(f"[JUDGEMENT 2/4] Enhanced: ✓ {len(enhanced.enhanced)} chars, {len(enhanced.practices_applied)} practices in {time.time() - step_start:.2f}s")
+            logger.info(f"[JUDGEMENT 2/5] Enhanced: ✓ {len(enhanced.enhanced)} chars, {len(enhanced.practices_applied)} practices in {time.time() - step_start:.2f}s")
         except asyncio.TimeoutError:
-            logger.error(f"[JUDGEMENT 2/4] TIMEOUT after {LLM_TIMEOUT}s - skipping judgement")
+            logger.error(f"[JUDGEMENT 2/5] TIMEOUT after {LLM_TIMEOUT}s - skipping judgement")
             return
+        
+        # Step 2.5: Cross-session enhancement with relevance filtering
+        step_start = time.time()
+        cross_session_enhanced = None
+        cross_session_score = None
+        cross_session_improvements = []
+        cross_session_relevance_score = 0.0
+        try:
+            from supernova.memory.memory import SemanticMemory
+            
+            logger.info(f"[JUDGEMENT 2.5/5] Cross-session enhancement with relevance filtering...")
+            memory = SemanticMemory()
+            
+            # Get session for current codebase context
+            codebase = data.get('metadata', {}).get('workspace_root', '') or data.get('codebase_name', '')
+            current_session_id = data.get('conversation_id', '')
+            
+            # Retrieve related memories from past sessions with relevance filtering
+            related_memories = memory.retrieve(
+                query=user_message,
+                top_k=5,
+                codebase=codebase if codebase else None,
+                exclude_session=current_session_id  # Exclude current session
+            )
+            
+            # Filter by minimum relevance score (0.6 threshold)
+            MIN_RELEVANCE = 0.6
+            related_memories = [m for m in related_memories if m.get('similarity', 0) >= MIN_RELEVANCE]
+            
+            if related_memories:
+                # Calculate average relevance score
+                cross_session_relevance_score = sum(m.get('similarity', 0) for m in related_memories) / len(related_memories)
+                
+                # Build cross-session context from related memories
+                cross_session_context = "\n\n### Related Context from Past Sessions:\n"
+                for mem in related_memories:
+                    relevance = mem.get('similarity', 0.0)
+                    content = mem.get('content', str(mem))[:500]
+                    cross_session_context += f"\n**[Relevance: {relevance:.2f}]** {content}...\n"
+                
+                # Enhance with cross-session context
+                cross_session_result = await asyncio.wait_for(
+                    enhancer.enhance_with_analysis(user_message + cross_session_context, analysis),
+                    timeout=LLM_TIMEOUT
+                )
+                cross_session_enhanced = cross_session_result.enhanced
+                cross_session_improvements = [f"Added {len(related_memories)} related memories (avg relevance: {cross_session_relevance_score:.2f})"]
+                
+                logger.info(f"[JUDGEMENT 2.5/5] Cross-session: ✓ {len(cross_session_enhanced)} chars from {len(related_memories)} memories (relevance: {cross_session_relevance_score:.2f}) in {time.time() - step_start:.2f}s")
+            else:
+                logger.info(f"[JUDGEMENT 2.5/5] Cross-session: skipped (no related memories found)")
+        except Exception as e:
+            logger.warning(f"[JUDGEMENT 2.5/5] Cross-session: ⚠ skipped ({type(e).__name__}: {e})")
         
         # Step 3: Judge (compare original vs enhanced) (with timeout)
         step_start = time.time()
-        logger.info(f"[JUDGEMENT 3/4] Judging original vs enhanced...")
+        logger.info(f"[JUDGEMENT 3/5] Judging original vs enhanced...")
         try:
             evaluation = await asyncio.wait_for(
                 judge.evaluate(
@@ -291,10 +370,32 @@ async def _run_judgement_engine(data: dict, settings):
                 ),
                 timeout=LLM_TIMEOUT
             )
-            logger.info(f"[JUDGEMENT 3/4] Judge: ✓ {evaluation.original_score:.2f}→{evaluation.enhanced_score:.2f} [{evaluation.verdict}] in {time.time() - step_start:.2f}s")
+            logger.info(f"[JUDGEMENT 3/5] Judge: ✓ {evaluation.original_score:.2f}→{evaluation.enhanced_score:.2f} [{evaluation.verdict}] in {time.time() - step_start:.2f}s")
         except asyncio.TimeoutError:
-            logger.error(f"[JUDGEMENT 3/4] TIMEOUT after {LLM_TIMEOUT}s - skipping OpenSearch")
+            logger.error(f"[JUDGEMENT 3/5] TIMEOUT after {LLM_TIMEOUT}s - skipping OpenSearch")
             return
+        
+        # Step 3.5: Judge cross-session enhanced if available
+        if cross_session_enhanced:
+            step_start = time.time()
+            logger.info(f"[JUDGEMENT 3.5/5] Judging cross-session enhanced vs basic enhanced...")
+            try:
+                cross_evaluation = await asyncio.wait_for(
+                    judge.evaluate(
+                        original=enhanced.enhanced,  # Compare against basic enhanced
+                        enhanced=cross_session_enhanced,
+                        session_id=data.get('conversation_id', ''),
+                        prompt_id=f"prompt_{datetime.now(timezone.utc).timestamp():.0f}_cross",
+                    ),
+                    timeout=LLM_TIMEOUT
+                )
+                cross_session_score = cross_evaluation.enhanced_score
+                cross_session_improvements.append(f"Cross-session verdict: {cross_evaluation.verdict}")
+                if cross_evaluation.key_improvements:
+                    cross_session_improvements.extend(cross_evaluation.key_improvements[:3])
+                logger.info(f"[JUDGEMENT 3.5/5] Cross-session judge: ✓ {cross_evaluation.original_score:.2f}→{cross_evaluation.enhanced_score:.2f} [{cross_evaluation.verdict}] in {time.time() - step_start:.2f}s")
+            except asyncio.TimeoutError:
+                logger.warning(f"[JUDGEMENT 3.5/5] TIMEOUT after {LLM_TIMEOUT}s - skipping cross-session judgement")
         
         # Step 4: Store in OpenSearch
         step_start = time.time()
@@ -317,9 +418,13 @@ async def _run_judgement_engine(data: dict, settings):
                     verdict=evaluation.verdict,
                     judgement_type="standalone",  # Per-prompt evaluation
                     key_improvements=evaluation.key_improvements,
+                    # Cross-session enhancement fields (Fixed field names)
+                    cross_session_enhanced_prompt=cross_session_enhanced or "",
+                    cross_session_score=cross_session_score or 0.0,
+                    cross_session_context_count=len(cross_session_improvements) if cross_session_improvements else 0,
                 )
                 await os_client.index_evaluation(doc)
-                logger.info(f"[JUDGEMENT 4/4] OpenSearch: ✓ Indexed standalone evaluation in {time.time() - step_start:.2f}s")
+                logger.info(f"[JUDGEMENT 4/5] OpenSearch: ✓ Indexed standalone evaluation with cross-session data in {time.time() - step_start:.2f}s")
                 
                 # Step 5: Session-level evaluation (if enough prompts in session)
                 session_id = data.get('conversation_id', '')
@@ -448,6 +553,9 @@ async def _run_judgement_engine(data: dict, settings):
             f"(+{evaluation.improvement_delta:.2f}) [{evaluation.verdict}]"
         )
         
+        # Step 7: Save to Cross-Session Memory (ChromaDB + Neo4j)
+        await _save_to_memory(data, user_message, enhanced, evaluation, settings)
+        
     except ImportError as e:
         logger.error(f"[JUDGEMENT] ✗ ImportError - missing dependencies: {e}")
     except Exception as e:
@@ -499,6 +607,161 @@ async def _save_to_postgres(data: dict, s3_key: str, settings):
         await pg.ensure_schema()
         await pg.insert_metrics(metrics)
         logger.info(f"PostgreSQL: Saved metrics for {data.get('type', 'unknown')}")
+
+
+async def _save_to_memory(data: dict, user_message: str, enhanced, evaluation, settings):
+    """
+    Save interaction to cross-session memory (ChromaDB + Neo4j).
+    
+    Saves to Neo4j and ChromaDB INDEPENDENTLY so one failure doesn't block the other.
+    """
+    import time
+    import os
+    
+    step_start = time.time()
+    
+    # Skip if memory is disabled
+    skip_memory = os.environ.get('SUPERNOVA_SKIP_MEMORY', '').lower() in ('1', 'true', 'yes')
+    if skip_memory:
+        logger.info(f"[MEMORY] SKIPPED (SUPERNOVA_SKIP_MEMORY=1)")
+        return
+    
+    # Extract session info
+    session_id = data.get('conversation_id', 'unknown')
+    codebase_name = data.get('metadata', {}).get('codebase_name', 'unknown')
+    session_title = data.get('metadata', {}).get('session_title', f"Session {session_id[:8]}")
+    
+    # Detect task type from the user message
+    try:
+        from supernova.memory.segmenter import TaskSegmenter
+        from supernova.memory.models import TaskType, Session, TaskSegment, MemoryUnit
+        
+        segmenter = TaskSegmenter()
+        task_type = segmenter.detect_task_type(user_message)
+    except ImportError as e:
+        logger.warning(f"[MEMORY] SKIPPED (dependencies not installed): {e}")
+        return
+    
+    task_segment_id = f"task_{datetime.now(timezone.utc).timestamp():.0f}"
+    memory_id = f"mem_{datetime.now(timezone.utc).timestamp():.0f}"
+    
+    # Build memory content - Use Summarizer for high-signal storage
+    try:
+        from supernova.utils.summarizer import Summarizer
+        summarizer = Summarizer()
+        
+        # COST FILTER: Only summarize substantial interactions (> 100 chars)
+        if len(user_message) > 100:
+            logger.info(f"[MEMORY] Generating high-signal summary for storage...")
+            summary = await summarizer.summarize_interaction(
+                user_msg=user_message,
+                assistant_resp=data.get('assistant_response', '')
+            )
+            
+            if summary:
+                memory_content = summarizer.format_summary_for_context(summary)
+                logger.info(f"[MEMORY] Solution pattern extracted: {summary.goal[:50]}...")
+            else:
+                # Fallback
+                memory_content = (
+                    f"Original: {user_message[:300]}\n"
+                    f"Score: {evaluation.original_score:.2f} → {evaluation.enhanced_score:.2f}\n"
+                    f"Key improvements: {', '.join(evaluation.key_improvements[:3])}"
+                )
+        else:
+            logger.info(f"[MEMORY] Skipping summary (too short), using raw preview")
+            memory_content = f"Original: {user_message[:300]}"
+            
+    except Exception as e:
+        logger.warning(f"[MEMORY] Summarization failed, using fallback: {e}")
+        memory_content = f"Original: {user_message[:300]}"
+
+    importance_score = min(1.0, 0.5 + evaluation.improvement_delta)
+    
+    neo4j_success = False
+    chroma_success = False
+    
+    # === 1. Save to Neo4j (Graph) ===
+    try:
+        from supernova.memory.graph_store import GraphMemory
+        
+        logger.info(f"[MEMORY] Saving to Neo4j...")
+        graph = GraphMemory(
+            uri=settings.neo4j_uri,
+            user=settings.neo4j_user,
+            password=settings.neo4j_password,
+        )
+        
+        try:
+            # Create session
+            graph.create_session(Session(
+                id=session_id,
+                title=session_title,
+                codebase_name=codebase_name,
+            ))
+            
+            # Create task segment
+            graph.create_task_segment(TaskSegment(
+                id=task_segment_id,
+                session_id=session_id,
+                task_type=task_type,
+                summary=user_message[:200],
+                start_turn=data.get('metadata', {}).get('turn_number', 0),
+                end_turn=data.get('metadata', {}).get('turn_number', 0),
+                outcome="success" if evaluation.verdict == "enhanced_better" else "partial",
+            ))
+            
+            # Link memory with metadata
+            graph.link_memory(
+                memory_id=memory_id,
+                task_segment_id=task_segment_id,
+                content_preview=memory_content,
+                task_type=task_type.value,
+                codebase_name=codebase_name,
+                importance_score=importance_score,
+            )
+            
+            neo4j_success = True
+            logger.info(f"[MEMORY] Neo4j: ✓ Session={session_id[:8]}, Task={task_type.value}")
+        finally:
+            graph.close()
+            
+    except Exception as e:
+        logger.warning(f"[MEMORY] Neo4j: ✗ FAILED - {type(e).__name__}: {e}")
+    
+    # === 2. Save to ChromaDB (Vector) ===
+    try:
+        from supernova.memory.vector_store import VectorMemory
+        
+        logger.info(f"[MEMORY] Saving to ChromaDB ({settings.chroma_persist_dir})...")
+        vector = VectorMemory(persist_dir=settings.chroma_persist_dir)
+        
+        vector.add(MemoryUnit(
+            id=memory_id,
+            content=memory_content,
+            session_id=session_id,
+            task_segment_id=task_segment_id,
+            task_type=task_type,
+            codebase_name=codebase_name,
+            importance_score=importance_score,
+        ))
+        
+        chroma_success = True
+        logger.info(f"[MEMORY] ChromaDB: ✓ Added memory {memory_id[:8]}")
+        
+    except Exception as e:
+        logger.warning(f"[MEMORY] ChromaDB: ✗ FAILED - {type(e).__name__}: {e}")
+    
+    # Summary
+    elapsed = time.time() - step_start
+    if neo4j_success and chroma_success:
+        logger.info(f"[MEMORY] ✓ Saved to both Neo4j + ChromaDB in {elapsed:.2f}s")
+    elif neo4j_success:
+        logger.info(f"[MEMORY] ⚠ Saved to Neo4j only in {elapsed:.2f}s (ChromaDB failed)")
+    elif chroma_success:
+        logger.info(f"[MEMORY] ⚠ Saved to ChromaDB only in {elapsed:.2f}s (Neo4j failed)")
+    else:
+        logger.warning(f"[MEMORY] ✗ Both stores failed in {elapsed:.2f}s")
 
 
 async def _save_to_opensearch(data: dict, settings):
@@ -607,6 +870,29 @@ async def list_tools():
                 "required": ["file_path", "change_description"]
             }
         ),
+        Tool(
+            name="query_memory",
+            description="Query the agent's long-term memory for past interactions, decisions, and context. Use this to recall how you solved similar problems before.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query (e.g., 'How did I implement the S3 backend?')"
+                    },
+                    "task_type": {
+                        "type": "string",
+                        "enum": ["implementation", "refactoring", "debugging", "documentation", "testing", "other"],
+                        "description": "Optional task type to filter results"
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Number of results to return (default 5)"
+                    }
+                },
+                "required": ["query"]
+            }
+        ),
     ]
 
 
@@ -701,6 +987,49 @@ async def call_tool(name: str, arguments: dict):
             return [TextContent(
                 type="text",
                 text=f"✗ Failed to log code change: {str(e)}"
+            )]
+    
+    elif name == "query_memory":
+        query = arguments.get("query", "")
+        task_type_str = arguments.get("task_type")
+        top_k = arguments.get("top_k", 5)
+        
+        # Ensure worker/memory is initialized
+        if not _memory:
+            _start_background_worker()
+            # If still None (failed init), error out
+            if not _memory:
+                return [TextContent(type="text", text="✗ Memory system not available (check logs).")]
+        
+        try:
+            from supernova.memory.models import TaskType
+            
+            task_type = None
+            if task_type_str:
+                try:
+                    task_type = TaskType(task_type_str.lower())
+                except ValueError:
+                    logger.warning(f"Invalid task_type: {task_type_str}, ignoring filter")
+            
+            results = _memory.retrieve( # type: ignore
+                query=query,
+                task_type=task_type,
+                top_k=top_k
+            )
+            
+            if not results:
+                return [TextContent(type="text", text="No matching memories found.")]
+            
+            # Return JSON for Agent parsing
+            return [TextContent(
+                type="text",
+                text=json.dumps(results, indent=2)
+            )]
+        except Exception as e:
+            logger.error(f"Failed to query memory: {e}")
+            return [TextContent(
+                type="text",
+                text=f"✗ Failed to query memory: {str(e)}"
             )]
     
     else:

@@ -399,7 +399,104 @@ class PromptEnhancer:
             practices.extend(additional)
         
         return practices
+    
+    # ==================== Cross-Session Memory Integration ====================
+    
+    async def enhance_with_memory(
+        self,
+        prompt: str,
+        session_id: str,
+        codebase_name: str,
+        memory: "SemanticMemory",
+    ) -> EnhancedPrompt:
+        """
+        Enhance prompt using cross-session memory.
+        
+        Retrieves relevant past patterns based on:
+        - Detected task type (implementation, debugging, etc.)
+        - Same codebase
+        - Excluding current session (to get cross-session context)
+        
+        Args:
+            prompt: Original prompt to enhance.
+            session_id: Current session ID (will be excluded from memory search).
+            codebase_name: Codebase name for filtering.
+            memory: SemanticMemory instance.
+            
+        Returns:
+            EnhancedPrompt with cross-session context applied.
+        """
+        from supernova.memory.segmenter import TaskSegmenter
+        from supernova.memory.models import TaskType
+        
+        logger.info(f"[ENHANCER] enhance_with_memory() for session {session_id}")
+        
+        # Step 1: Detect task type for this prompt
+        segmenter = TaskSegmenter()
+        task_type = segmenter.detect_task_type(prompt)
+        logger.info(f"[ENHANCER] Detected task type: {task_type.value}")
+        
+        # Step 2: Retrieve relevant memories from past sessions
+        memories = memory.retrieve(
+            query=prompt,
+            task_type=task_type,
+            codebase=codebase_name,
+            exclude_session=session_id,
+            top_k=5,
+        )
+        logger.info(f"[ENHANCER] Retrieved {len(memories)} memories from past sessions")
+        
+        # Step 3: Format memories as additional context
+        memory_context = self._format_memories_as_context(memories)
+        
+        # Step 4: Create practices from memories
+        memory_practices = self._memories_to_practices(memories)
+        
+        # Step 5: Enhance with both practices and memory context
+        if memory_context:
+            # Prepend memory context to prompt
+            augmented_prompt = f"{memory_context}\n\n---\n\n{prompt}"
+            logger.debug(f"[ENHANCER] Augmented prompt with {len(memory_context)} chars of context")
+        else:
+            augmented_prompt = prompt
+        
+        # Use standard enhance with memory-derived practices
+        return await self.enhance(augmented_prompt, additional_practices=memory_practices)
+    
+    def _format_memories_as_context(self, memories: list[dict]) -> str:
+        """Format retrieved memories as context for enhancement."""
+        if not memories:
+            return ""
+        
+        lines = ["## Relevant Patterns from Past Sessions:\n"]
+        for i, mem in enumerate(memories[:5], 1):
+            content = mem.get("content", "")[:200]
+            similarity = mem.get("similarity", 0)
+            task_type = mem.get("metadata", {}).get("task_type", "unknown")
+            lines.append(f"{i}. [{task_type}] {content} (relevance: {similarity:.0%})")
+        
+        return "\n".join(lines)
+    
+    def _memories_to_practices(self, memories: list[dict]) -> list[BestPractice]:
+        """Convert memories to BestPractice objects for enhancement."""
+        practices = []
+        for mem in memories[:3]:  # Top 3 most relevant
+            content = mem.get("content", "")
+            task_type = mem.get("metadata", {}).get("task_type", "unknown")
+            practices.append(BestPractice(
+                id=f"memory-{mem.get('id', 'unknown')[:8]}",
+                title=f"Past {task_type} pattern",
+                description=content[:300],
+                example="",
+                source="cross-session-memory",
+            ))
+        return practices
 
 
 # Import for type hints (avoid circular import)
 from supernova.integrations.baml import PromptStructure
+
+# Type hint import for SemanticMemory (avoid circular import)
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from supernova.memory import SemanticMemory

@@ -17,6 +17,10 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# Include dashboard router
+from supernova.dashboard import router as dashboard_router
+app.include_router(dashboard_router)
+
 
 class LogListResponse(BaseModel):
     """Response for listing logs."""
@@ -592,6 +596,613 @@ async def test_session_judgement():
         results["traceback"] = traceback.format_exc()
     
     return results
+
+
+class TestMemoryRequest(BaseModel):
+    """Request for testing memory persistence."""
+    user_message: str = "Implement cursor-based pagination for the API"
+    conversation_id: str = "test-memory-e2e"
+
+
+@app.post("/test/memory")
+async def test_memory(request: TestMemoryRequest):
+    """
+    Test memory persistence to Neo4j and ChromaDB E2E.
+    
+    This validates that data flows correctly to both stores.
+    """
+    import time
+    from datetime import timezone
+    
+    settings = get_settings()
+    results = {
+        "status": "starting",
+        "neo4j": {"status": "pending"},
+        "chromadb": {"status": "pending"},
+        "errors": [],
+    }
+    
+    total_start = time.time()
+    session_id = request.conversation_id
+    user_message = request.user_message
+    
+    try:
+        from supernova.memory.segmenter import TaskSegmenter
+        from supernova.memory.models import TaskType, Session, TaskSegment, MemoryUnit
+        
+        # Detect task type
+        segmenter = TaskSegmenter()
+        task_type = segmenter.detect_task_type(user_message)
+        results["task_type"] = task_type.value
+        
+        task_segment_id = f"task_{int(time.time())}"
+        memory_id = f"mem_{int(time.time())}"
+        
+        memory_content = (
+            f"Original: {user_message[:300]}\n"
+            f"Test memory for E2E validation\n"
+            f"Task type: {task_type.value}"
+        )
+        
+        # === 1. Save to Neo4j ===
+        try:
+            from supernova.memory.graph_store import GraphMemory
+            
+            results["neo4j"]["status"] = "connecting"
+            results["neo4j"]["uri"] = settings.neo4j_uri
+            
+            graph = GraphMemory(
+                uri=settings.neo4j_uri,
+                user=settings.neo4j_user,
+                password=settings.neo4j_password,
+            )
+            
+            try:
+                # Create session
+                graph.create_session(Session(
+                    id=session_id,
+                    title=f"E2E Test {session_id[:8]}",
+                    codebase_name="supernova",
+                ))
+                
+                # Create task segment
+                graph.create_task_segment(TaskSegment(
+                    id=task_segment_id,
+                    session_id=session_id,
+                    task_type=task_type,
+                    summary=user_message[:200],
+                    start_turn=0,
+                    end_turn=0,
+                    outcome="success",
+                ))
+                
+                # Link memory with metadata
+                graph.link_memory(
+                    memory_id=memory_id,
+                    task_segment_id=task_segment_id,
+                    content_preview=memory_content,
+                    task_type=task_type.value,
+                    codebase_name="supernova",
+                    importance_score=0.8,
+                )
+                
+                # Get stats
+                stats = graph.stats()
+                results["neo4j"]["status"] = "success"
+                results["neo4j"]["stats"] = stats
+                results["neo4j"]["session_id"] = session_id
+                results["neo4j"]["task_segment_id"] = task_segment_id
+                results["neo4j"]["memory_id"] = memory_id
+                
+            finally:
+                graph.close()
+                
+        except Exception as e:
+            import traceback
+            results["neo4j"]["status"] = "error"
+            results["neo4j"]["error"] = str(e)
+            results["neo4j"]["traceback"] = traceback.format_exc()
+            results["errors"].append(f"Neo4j: {e}")
+        
+        # === 2. Save to ChromaDB ===
+        try:
+            from supernova.memory.vector_store import VectorMemory
+            
+            results["chromadb"]["status"] = "connecting"
+            results["chromadb"]["persist_dir"] = settings.chroma_persist_dir
+            
+            vector = VectorMemory(persist_dir=settings.chroma_persist_dir)
+            
+            vector.add(MemoryUnit(
+                id=memory_id,
+                content=memory_content,
+                session_id=session_id,
+                task_segment_id=task_segment_id,
+                task_type=task_type,
+                codebase_name="supernova",
+                importance_score=0.8,
+            ))
+            
+            # Get count
+            count = vector.count()
+            results["chromadb"]["status"] = "success"
+            results["chromadb"]["count"] = count
+            results["chromadb"]["memory_id"] = memory_id
+            
+        except Exception as e:
+            import traceback
+            results["chromadb"]["status"] = "error"
+            results["chromadb"]["error"] = str(e)
+            results["chromadb"]["traceback"] = traceback.format_exc()
+            results["errors"].append(f"ChromaDB: {e}")
+        
+        # Summary
+        results["total_time"] = time.time() - total_start
+        if results["neo4j"]["status"] == "success" and results["chromadb"]["status"] == "success":
+            results["status"] = "success"
+        elif results["neo4j"]["status"] == "success" or results["chromadb"]["status"] == "success":
+            results["status"] = "partial"
+        else:
+            results["status"] = "failed"
+            
+    except ImportError as e:
+        results["status"] = "error"
+        results["error"] = f"Missing dependencies: {e}"
+    except Exception as e:
+        import traceback
+        results["status"] = "error"
+        results["error"] = str(e)
+        results["traceback"] = traceback.format_exc()
+    
+    return results
+
+
+@app.get("/test/memory/stats")
+async def get_memory_stats():
+    """Get current memory store stats."""
+    settings = get_settings()
+    results = {
+        "neo4j": {"status": "pending"},
+        "chromadb": {"status": "pending"},
+    }
+    
+    # Neo4j stats
+    try:
+        from supernova.memory.graph_store import GraphMemory
+        
+        graph = GraphMemory(
+            uri=settings.neo4j_uri,
+            user=settings.neo4j_user,
+            password=settings.neo4j_password,
+        )
+        try:
+            results["neo4j"]["stats"] = graph.stats()
+            results["neo4j"]["status"] = "success"
+        finally:
+            graph.close()
+    except Exception as e:
+        results["neo4j"]["status"] = "error"
+        results["neo4j"]["error"] = str(e)
+    
+    # ChromaDB stats
+    try:
+        from supernova.memory.vector_store import VectorMemory
+        
+        vector = VectorMemory(persist_dir=settings.chroma_persist_dir)
+        results["chromadb"]["count"] = vector.count()
+        results["chromadb"]["persist_dir"] = settings.chroma_persist_dir
+        results["chromadb"]["status"] = "success"
+    except Exception as e:
+        results["chromadb"]["status"] = "error"
+        results["chromadb"]["error"] = str(e)
+    
+    return results
+
+
+@app.get("/memories")
+async def get_memories(
+    query: Optional[str] = Query(default=None, description="Search query for semantic similarity"),
+    task_type: Optional[str] = Query(default=None, description="Filter by task type (debugging, implementation, testing, etc)"),
+    limit: int = Query(default=20, le=100, description="Max memories to return"),
+):
+    """
+    Get memories from ChromaDB.
+    
+    Without query: Returns all memories (up to limit)
+    With query: Returns semantically similar memories
+    """
+    settings = get_settings()
+    
+    try:
+        from supernova.memory.vector_store import VectorMemory
+        from supernova.memory.models import TaskType
+        
+        vector = VectorMemory(persist_dir=settings.chroma_persist_dir)
+        
+        if query:
+            # Semantic search
+            task_filter = None
+            if task_type:
+                try:
+                    task_filter = TaskType(task_type)
+                except ValueError:
+                    pass
+            
+            results = vector.search(
+                query=query,
+                task_type_filter=task_filter,
+                top_k=limit,
+            )
+            
+            return {
+                "source": "chromadb",
+                "persist_dir": settings.chroma_persist_dir,
+                "query": query,
+                "task_type_filter": task_type,
+                "count": len(results),
+                "memories": results,
+            }
+        else:
+            # Get all memories (raw ChromaDB access)
+            vector._ensure_initialized()
+            
+            # Build where filter for task_type
+            where = None
+            if task_type:
+                where = {"task_type": {"$eq": task_type}}
+            
+            raw_results = vector._collection.get(
+                limit=limit,
+                where=where,
+                include=["documents", "metadatas"],
+            )
+            
+            memories = []
+            if raw_results["documents"]:
+                for i, doc in enumerate(raw_results["documents"]):
+                    memories.append({
+                        "id": raw_results["ids"][i],
+                        "content": doc,
+                        "metadata": raw_results["metadatas"][i] if raw_results["metadatas"] else {},
+                    })
+            
+            return {
+                "source": "chromadb",
+                "persist_dir": settings.chroma_persist_dir,
+                "total_count": vector.count(),
+                "returned_count": len(memories),
+                "task_type_filter": task_type,
+                "memories": memories,
+            }
+            
+    except ImportError as e:
+        raise HTTPException(status_code=500, detail=f"ChromaDB dependencies not installed: {e}")
+    except Exception as e:
+        import traceback
+        raise HTTPException(status_code=500, detail=f"ChromaDB error: {e}\n{traceback.format_exc()}")
+
+
+class TestCrossSessionRequest(BaseModel):
+    """Request for testing cross-session enhancement."""
+    user_message: str = "Implement caching for the vector search API"
+    session_id: str = "test-cross-session"
+    codebase_name: str = "supernova"
+    relevance_threshold: float = 0.4  # Lower for testing
+
+
+@app.post("/test/cross-session")
+async def test_cross_session(request: TestCrossSessionRequest):
+    """
+    Test cross-session enhancement with relevance filtering.
+    
+    This endpoint:
+    1. Creates mock session data (if not exists)
+    2. Retrieves memories with relevance filtering
+    3. Shows what context is included vs filtered
+    4. Demonstrates the cross-session enhancement flow
+    """
+    import time
+    import tempfile
+    
+    settings = get_settings()
+    results = {
+        "status": "starting",
+        "steps": {},
+        "data_persisted": {},
+        "errors": [],
+    }
+    
+    total_start = time.time()
+    
+    try:
+        from supernova.memory.models import Session, TaskSegment, MemoryUnit, TaskType
+        from supernova.memory.memory import SemanticMemory
+        from supernova.judgement.cross_session import (
+            CrossSessionEnhancer,
+            CrossSessionConfig,
+        )
+        
+        # Step 1: Setup memory (use temp dir for ChromaDB if no persistence configured)
+        results["steps"]["1_setup"] = {"status": "starting"}
+        
+        persist_dir = settings.chroma_persist_dir or tempfile.mkdtemp()
+        
+        try:
+            memory = SemanticMemory(
+                chroma_persist_dir=persist_dir,
+                neo4j_uri=settings.neo4j_uri,
+                neo4j_user=settings.neo4j_user,
+                neo4j_password=settings.neo4j_password,
+            )
+            results["steps"]["1_setup"]["neo4j"] = "connected"
+        except Exception as e:
+            results["steps"]["1_setup"]["neo4j"] = f"failed: {e}"
+            # Continue with vector-only
+            from supernova.memory.vector_store import VectorMemory
+            memory = None
+            vector_only = VectorMemory(persist_dir=persist_dir)
+            results["steps"]["1_setup"]["mode"] = "vector_only"
+        
+        results["steps"]["1_setup"]["status"] = "complete"
+        results["steps"]["1_setup"]["persist_dir"] = persist_dir
+        
+        # Step 2: Create mock past sessions (if memory available)
+        results["steps"]["2_create_mock_data"] = {"status": "starting"}
+        
+        mock_memories = [
+            # Database implementation (HIGH relevance for caching query)
+            MemoryUnit(
+                id="mock-vec-impl",
+                content="Implemented ChromaDB vector store with persistent client. Used cosine similarity and hnsw index for fast retrieval.",
+                session_id="session-past-db",
+                task_segment_id="task-db-1",
+                task_type=TaskType.IMPLEMENTATION,
+                codebase_name="supernova",
+                importance_score=0.9,
+            ),
+            # Debugging (MEDIUM relevance)
+            MemoryUnit(
+                id="mock-debug-1",
+                content="Fixed timeout issue by implementing connection pooling and retry logic for Neo4j connections.",
+                session_id="session-past-debug",
+                task_segment_id="task-debug-1",
+                task_type=TaskType.DEBUGGING,
+                codebase_name="supernova",
+                importance_score=0.7,
+            ),
+            # General exploration (LOW relevance for caching query)
+            MemoryUnit(
+                id="mock-explore-1",
+                content="Supernova is a system for capturing and analyzing LLM conversations to improve prompt quality through automated enhancement.",
+                session_id="session-past-explore",
+                task_segment_id="task-explore-1",
+                task_type=TaskType.EXPLORATION,
+                codebase_name="supernova",
+                importance_score=0.3,
+            ),
+            # Caching related (VERY HIGH relevance)
+            MemoryUnit(
+                id="mock-cache-1",
+                content="Implemented LRU cache for embedding generation to avoid recomputing embeddings for repeated queries. Used functools.lru_cache.",
+                session_id="session-past-cache",
+                task_segment_id="task-cache-1",
+                task_type=TaskType.IMPLEMENTATION,
+                codebase_name="supernova",
+                importance_score=0.95,
+            ),
+        ]
+        
+        if memory:
+            # Create sessions
+            for sess_id in ["session-past-db", "session-past-debug", "session-past-explore", "session-past-cache"]:
+                try:
+                    memory.create_session(Session(
+                        id=sess_id,
+                        title=f"Past Session: {sess_id}",
+                        codebase_name="supernova",
+                    ))
+                except:
+                    pass  # Session may already exist
+            
+            # Create task segments
+            segments = [
+                TaskSegment(id="task-db-1", session_id="session-past-db", task_type=TaskType.IMPLEMENTATION, summary="DB Implementation", start_turn=0, end_turn=5),
+                TaskSegment(id="task-debug-1", session_id="session-past-debug", task_type=TaskType.DEBUGGING, summary="Debugging", start_turn=0, end_turn=3),
+                TaskSegment(id="task-explore-1", session_id="session-past-explore", task_type=TaskType.EXPLORATION, summary="Exploration", start_turn=0, end_turn=2),
+                TaskSegment(id="task-cache-1", session_id="session-past-cache", task_type=TaskType.IMPLEMENTATION, summary="Caching", start_turn=0, end_turn=4),
+            ]
+            for seg in segments:
+                try:
+                    memory.add_task_segment(seg)
+                except:
+                    pass
+            
+            # Add memories
+            for mem in mock_memories:
+                try:
+                    memory.add_memory(mem)
+                except:
+                    pass
+                    
+            results["steps"]["2_create_mock_data"]["memories_added"] = len(mock_memories)
+            results["steps"]["2_create_mock_data"]["status"] = "complete"
+        else:
+            # Vector only mode
+            for mem in mock_memories:
+                try:
+                    vector_only.add(mem)
+                except:
+                    pass
+            results["steps"]["2_create_mock_data"]["memories_added"] = len(mock_memories)
+            results["steps"]["2_create_mock_data"]["status"] = "complete (vector_only)"
+        
+        # Step 3: Test relevance filtering
+        results["steps"]["3_relevance_filter"] = {"status": "starting"}
+        
+        if memory:
+            retrieval = memory.retrieve_with_relevance(
+                query=request.user_message,
+                session_id=request.session_id,
+                codebase=request.codebase_name,
+                relevance_threshold=request.relevance_threshold,
+                top_k=10,
+            )
+            
+            results["steps"]["3_relevance_filter"]["threshold"] = request.relevance_threshold
+            results["steps"]["3_relevance_filter"]["included"] = [
+                {
+                    "id": m["id"],
+                    "similarity": round(m["relevance_score"], 4),
+                    "task_type": m.get("metadata", {}).get("task_type", "unknown"),
+                    "content_preview": m["content"][:100] + "...",
+                }
+                for m in retrieval["included"]
+            ]
+            results["steps"]["3_relevance_filter"]["filtered"] = [
+                {
+                    "id": m["id"],
+                    "similarity": round(m["relevance_score"], 4),
+                    "task_type": m.get("metadata", {}).get("task_type", "unknown"),
+                    "content_preview": m["content"][:100] + "...",
+                }
+                for m in retrieval["filtered"]
+            ]
+            results["steps"]["3_relevance_filter"]["status"] = "complete"
+        else:
+            # Vector only
+            results_vec = vector_only.search(
+                query=request.user_message,
+                top_k=10,
+                exclude_session=request.session_id,
+            )
+            
+            included = [r for r in results_vec if r["similarity"] >= request.relevance_threshold]
+            filtered = [r for r in results_vec if r["similarity"] < request.relevance_threshold]
+            
+            results["steps"]["3_relevance_filter"]["threshold"] = request.relevance_threshold
+            results["steps"]["3_relevance_filter"]["included"] = [
+                {
+                    "id": m["id"],
+                    "similarity": round(m["similarity"], 4),
+                    "task_type": m.get("metadata", {}).get("task_type", "unknown"),
+                    "content_preview": m["content"][:100] + "...",
+                }
+                for m in included
+            ]
+            results["steps"]["3_relevance_filter"]["filtered"] = [
+                {
+                    "id": m["id"],
+                    "similarity": round(m["similarity"], 4),
+                    "task_type": m.get("metadata", {}).get("task_type", "unknown"),
+                    "content_preview": m["content"][:100] + "...",
+                }
+                for m in filtered
+            ]
+            results["steps"]["3_relevance_filter"]["status"] = "complete (vector_only)"
+        
+        # Step 4: Data persistence info
+        results["data_persisted"] = {
+            "chromadb": {
+                "persist_dir": persist_dir,
+                "memories_count": memory._vector.count() if memory else vector_only.count(),
+            },
+        }
+        
+        if memory:
+            try:
+                graph_stats = memory._graph.stats()
+                results["data_persisted"]["neo4j"] = {
+                    "uri": settings.neo4j_uri,
+                    "sessions": graph_stats.get("sessions", 0),
+                    "tasks": graph_stats.get("tasks", 0),
+                    "memories": graph_stats.get("memories", 0),
+                }
+            except:
+                pass
+            
+            memory.close()
+        
+        results["status"] = "complete"
+        results["total_time"] = round(time.time() - total_start, 3)
+        
+    except Exception as e:
+        import traceback
+        results["status"] = "error"
+        results["error"] = str(e)
+        results["traceback"] = traceback.format_exc()
+        results["total_time"] = round(time.time() - total_start, 3)
+    
+    return results
+
+
+@app.get("/test/cross-session/memories")
+async def get_cross_session_context(
+    query: str = Query(description="Query to find related context"),
+    session_id: str = Query(default="current-session", description="Current session to exclude"),
+    threshold: float = Query(default=0.4, description="Relevance threshold"),
+    limit: int = Query(default=10, le=50),
+):
+    """
+    Get cross-session context with relevance filtering.
+    
+    Shows what memories would be included/filtered for a given query.
+    """
+    settings = get_settings()
+    
+    try:
+        from supernova.memory.memory import SemanticMemory
+        
+        memory = SemanticMemory(
+            chroma_persist_dir=settings.chroma_persist_dir,
+            neo4j_uri=settings.neo4j_uri,
+            neo4j_user=settings.neo4j_user,
+            neo4j_password=settings.neo4j_password,
+        )
+        
+        try:
+            result = memory.retrieve_with_relevance(
+                query=query,
+                session_id=session_id,
+                codebase="supernova",
+                relevance_threshold=threshold,
+                top_k=limit,
+            )
+            
+            return {
+                "query": query,
+                "session_excluded": session_id,
+                "threshold": threshold,
+                "included_count": len(result["included"]),
+                "filtered_count": len(result["filtered"]),
+                "included": [
+                    {
+                        "id": m["id"],
+                        "similarity": round(m["relevance_score"], 4),
+                        "task_type": m.get("metadata", {}).get("task_type"),
+                        "content": m["content"][:200],
+                        "graph_context": m.get("graph_context"),
+                    }
+                    for m in result["included"]
+                ],
+                "filtered": [
+                    {
+                        "id": m["id"],
+                        "similarity": round(m["relevance_score"], 4),
+                        "task_type": m.get("metadata", {}).get("task_type"),
+                        "content": m["content"][:200],
+                    }
+                    for m in result["filtered"]
+                ],
+            }
+        finally:
+            memory.close()
+            
+    except Exception as e:
+        import traceback
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error: {e}\n{traceback.format_exc()}"
+        )
 
 
 def create_app():
